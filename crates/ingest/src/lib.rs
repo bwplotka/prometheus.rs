@@ -18,6 +18,7 @@
 
 pub mod decompress;
 pub mod error;
+pub mod otap;
 pub mod proto;
 pub mod rw2;
 pub mod schema;
@@ -27,6 +28,9 @@ pub use decompress::{
     RW2_CONTENT_TYPE, parse_content_encoding, parse_rw2_content_type,
 };
 pub use error::IngestError;
+pub use otap::{
+    DATA_POINT_FLAG_NO_RECORDED_VALUE, OtapConfig, OtapMetricBatch, OtapNormalizer, OtapPayloadType,
+};
 pub use prometheus_schema::{
     COL_HISTOGRAM, COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES, COL_SERIES_ID,
     FileMeta, STALE_NAN, STALE_NAN_BITS, Sample, SchemaConfig, compute_series_id, is_stale_nan,
