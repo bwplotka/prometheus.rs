@@ -19,6 +19,8 @@
 pub mod decompress;
 pub mod error;
 pub mod otap;
+#[cfg(feature = "flight")]
+pub mod otap_flight;
 pub mod proto;
 pub mod rw2;
 pub mod schema;
@@ -30,6 +32,11 @@ pub use decompress::{
 pub use error::IngestError;
 pub use otap::{
     DATA_POINT_FLAG_NO_RECORDED_VALUE, OtapConfig, OtapMetricBatch, OtapNormalizer, OtapPayloadType,
+};
+#[cfg(feature = "flight")]
+pub use otap_flight::{
+    OTAP_FLUSH_APP_METADATA, OTAP_PAYLOAD_TYPE_METADATA_KEY, OtapBatchSink, OtapFlightService,
+    encode_otap_flight_data,
 };
 pub use prometheus_schema::{
     COL_HISTOGRAM, COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES, COL_SERIES_ID,
