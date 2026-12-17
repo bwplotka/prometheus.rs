@@ -40,7 +40,12 @@ tokio = { workspace = true, features = ["fs"] }
 vortex = { workspace = true }
 
 [dev-dependencies]
+benchfmt = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[[bench]]
+name = "vortex"
+harness = false
 
 [lints]
 workspace = true

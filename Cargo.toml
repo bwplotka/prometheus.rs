@@ -23,6 +23,7 @@ arrow-buffer = "60.2.0"
 arrow-schema = "60.2.0"
 arrow-select = "60.2.0"
 async-trait = "0.1"
+benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs", tag = "v0.1.0" }
 datafusion = { version = "56.0.0", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 parquet-variant = "60.2.0"
