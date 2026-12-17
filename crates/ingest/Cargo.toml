@@ -13,10 +13,11 @@ workspace = true
 [features]
 default = []
 # Optional Arrow Flight `do_put` gRPC receiver for streaming OTAP batches.
-flight = ["dep:arrow-flight", "dep:arrow-ipc", "dep:futures-core", "dep:futures-util", "dep:tonic"]
+flight = ["dep:arrow-buffer", "dep:arrow-flight", "dep:arrow-ipc", "dep:futures-core", "dep:futures-util", "dep:tonic"]
 
 [dependencies]
 arrow-array.workspace = true
+arrow-buffer = { workspace = true, optional = true }
 arrow-flight = { workspace = true, optional = true }
 arrow-ipc = { workspace = true, optional = true }
 arrow-schema.workspace = true

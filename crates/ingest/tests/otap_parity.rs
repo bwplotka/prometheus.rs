@@ -20,18 +20,20 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Float64Type, TimestampMillisecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    Float64Type, TimestampMillisecondType, UInt8Type, UInt16Type, UInt64Type,
 };
 use arrow_array::{
-    Array, ArrayRef, DictionaryArray, Float64Array, RecordBatch, StringArray, StringViewArray,
-    StructArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
+    Array, ArrayRef, DictionaryArray, Float64Array, RecordBatch, StringArray, StructArray,
+    TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
 };
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
+use parquet_variant::Variant;
+use parquet_variant_compute::VariantArray;
 use prometheus_ingest::{
-    DATA_POINT_FLAG_NO_RECORDED_VALUE, IngestBatch, IngestConfig, LABEL_COLUMN_PREFIX, OtapConfig,
-    OtapMetricBatch, OtapNormalizer, OtapPayloadType, RW2_CONTENT_TYPE, Rw2Config, Rw2Decoder,
-    is_stale_nan,
+    DATA_POINT_FLAG_NO_RECORDED_VALUE, IngestBatch, IngestConfig, OtapConfig, OtapMetricBatch,
+    OtapNormalizer, OtapPayloadType, RW2_CONTENT_TYPE, Rw2Config, Rw2Decoder, is_stale_nan,
 };
+use prometheus_schema::validate_schema;
 
 #[derive(Debug, PartialEq, Eq)]
 struct CanonicalRow {
@@ -45,51 +47,65 @@ struct CanonicalRow {
 
 fn extract_rows(out: &IngestBatch) -> Vec<CanonicalRow> {
     let batch = &out.batch;
-    let names = batch.column(0).as_dictionary::<UInt32Type>();
-    let name_vals = names
-        .values()
-        .as_any()
-        .downcast_ref::<StringViewArray>()
-        .unwrap();
+    let hot_labels = validate_schema(batch.schema().as_ref()).unwrap();
+    let names = batch.column(0).as_string_view();
     let series_ids = batch.column(1).as_primitive::<UInt64Type>();
-    let timestamps = batch.column(2).as_primitive::<TimestampMillisecondType>();
-    let values = batch.column(3).as_primitive::<Float64Type>();
+    let va = VariantArray::try_new(batch.column(4).as_ref()).unwrap();
+    let metadata = va.metadata_column().as_binary_view();
+    let residual_val = va.value_column().as_binary_view();
+    let typed_struct = va.typed_value_column().map(|t| t.as_struct());
+    let samples = batch.column(5).as_list::<i32>();
+    let inner = samples.values().as_struct();
+    let timestamps = inner.column(0).as_primitive::<TimestampMillisecondType>();
+    let values = inner.column(1).as_primitive::<Float64Type>();
+    let offsets = samples.value_offsets();
 
-    let mut label_cols = Vec::new();
-    for (idx, field) in batch.schema().fields().iter().enumerate() {
-        if let Some(key) = field.name().strip_prefix(LABEL_COLUMN_PREFIX) {
-            let dict = batch.column(idx).as_dictionary::<UInt32Type>();
-            let vals = dict
-                .values()
-                .as_any()
-                .downcast_ref::<StringViewArray>()
-                .unwrap();
-            label_cols.push((key.to_owned(), dict, vals));
-        }
-    }
-
-    (0..batch.num_rows())
-        .map(|row| {
-            let mut labels = BTreeMap::new();
-            for (key, dict, vals) in &label_cols {
-                if dict.is_valid(row) {
-                    labels.insert(
-                        key.clone(),
-                        vals.value(dict.keys().value(row) as usize).to_owned(),
-                    );
+    let mut rows = Vec::new();
+    for row in 0..batch.num_rows() {
+        let mut labels = BTreeMap::new();
+        if let Some(typed) = typed_struct
+            && !typed.is_null(row)
+        {
+            for key in &hot_labels {
+                let hs = typed.column_by_name(key).unwrap().as_struct();
+                let sv = hs.column_by_name("typed_value").unwrap().as_string_view();
+                if !hs.is_null(row) && !sv.is_null(row) && !sv.value(row).is_empty() {
+                    labels.insert(key.clone(), sv.value(row).to_owned());
                 }
             }
-            let val = values.value(row);
-            CanonicalRow {
-                name: name_vals.value(names.keys().value(row) as usize).to_owned(),
+        }
+        if !residual_val.is_null(row) {
+            let v = Variant::try_new(metadata.value(row), residual_val.value(row)).unwrap();
+            if let Some(obj) = v.as_object() {
+                for (k, val) in obj.iter() {
+                    if let Some(s) = val.as_string()
+                        && !s.is_empty()
+                    {
+                        labels.insert(k.to_owned(), s.to_owned());
+                    }
+                }
+            }
+        }
+        for i in (offsets[row] as usize)..(offsets[row + 1] as usize) {
+            let val = values.value(i);
+            rows.push(CanonicalRow {
+                name: names.value(row).to_owned(),
                 series_id: series_ids.value(row),
-                timestamp_ms: timestamps.value(row),
+                timestamp_ms: timestamps.value(i),
                 value_bits: val.to_bits(),
                 stale_nan: is_stale_nan(val),
-                labels,
-            }
-        })
-        .collect()
+                labels: labels.clone(),
+            });
+        }
+    }
+    rows.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.series_id.cmp(&b.series_id))
+            .then_with(|| a.timestamp_ms.cmp(&b.timestamp_ms))
+            .then_with(|| a.value_bits.cmp(&b.value_bits))
+    });
+    rows
 }
 
 /// Builds an OTAP batch matching the exact Go RW 2.0 fixture in `testdata/ingest/rw2/basic.snappy.bin`,
@@ -242,7 +258,9 @@ fn otap_matches_go_rw2_fixture_row_for_row() {
         .join("../../testdata/ingest/rw2/basic.snappy.bin");
     let snappy_bytes = std::fs::read(fixture_path).unwrap();
 
-    let ingest_cfg = IngestConfig::default().with_replica_labels(["replica"]);
+    let ingest_cfg = IngestConfig::default()
+        .with_replica_labels(["replica"])
+        .unwrap();
 
     let mut rw2 = Rw2Decoder::new(Rw2Config::default().with_ingest(ingest_cfg.clone()));
     let rw2_out = rw2
@@ -266,6 +284,16 @@ fn otap_matches_go_rw2_fixture_row_for_row() {
     let rw2_rows = extract_rows(&rw2_out);
     let otap_rows = extract_rows(&otap_out);
     assert_eq!(otap_rows, rw2_rows);
-    assert!(otap_rows[2].stale_nan);
-    assert_eq!(otap_rows[0].series_id, otap_rows[2].series_id);
+    assert!(
+        otap_rows
+            .iter()
+            .any(|r| r.name == "http_requests_total" && r.stale_nan)
+    );
+    let http_ids: Vec<u64> = otap_rows
+        .iter()
+        .filter(|r| r.name == "http_requests_total")
+        .map(|r| r.series_id)
+        .collect();
+    assert_eq!(http_ids.len(), 4);
+    assert!(http_ids.iter().all(|&id| id == http_ids[0]));
 }

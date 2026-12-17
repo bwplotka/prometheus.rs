@@ -22,7 +22,6 @@
 //! stripping, and canonical XXH3 `series_id` hashing.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -30,14 +29,10 @@ use arrow_array::types::{
 };
 use arrow_array::{Array, ArrayRef, RecordBatch, StringViewArray};
 use arrow_schema::{DataType, Field, TimeUnit};
+use prometheus_schema::{ChunkBatchBuilder, STALE_NAN, Sample};
 
-use crate::batch_builder::CanonicalBatchBuilder;
 use crate::error::IngestError;
-use crate::hash::{hash_sorted_labels, is_replica_label};
-use crate::schema::{
-    IngestBatch, IngestConfig, IngestStats, METRIC_NAME_COLUMN, STALE_NAN,
-    empty_ingest_record_batch,
-};
+use crate::schema::{IngestBatch, IngestConfig, IngestStats};
 
 /// OTLP/OTAP `DataPointFlags::NoRecordedValue` bit (`1 << 0`), mapped to Prometheus `STALE_NAN`.
 pub const DATA_POINT_FLAG_NO_RECORDED_VALUE: u32 = 1;
@@ -238,49 +233,6 @@ impl OtapConfig {
                 .promote_resource_attributes
                 .binary_search_by(|probe| probe.as_str().cmp(key))
                 .is_ok()
-    }
-}
-
-/// String interner building a single shared `StringViewArray` dictionary per output batch.
-struct BatchInterner {
-    strings: Vec<String>,
-    lookup: HashMap<String, u32>,
-}
-
-impl BatchInterner {
-    fn new() -> Self {
-        Self {
-            strings: Vec::new(),
-            lookup: HashMap::new(),
-        }
-    }
-
-    fn reset(&mut self) {
-        self.strings.clear();
-        self.lookup.clear();
-        // Reserve index 0 for the empty string to stay aligned with RW 2.0 dictionaries.
-        self.strings.push(String::new());
-        self.lookup.insert(String::new(), 0);
-    }
-
-    #[inline]
-    fn intern(&mut self, value: &str) -> Result<u32, IngestError> {
-        if let Some(&id) = self.lookup.get(value) {
-            return Ok(id);
-        }
-        let id = u32::try_from(self.strings.len()).map_err(|_| {
-            IngestError::InvalidRequest("dictionary exceeds u32 capacity".to_owned())
-        })?;
-        let owned = value.to_owned();
-        self.strings.push(owned.clone());
-        self.lookup.insert(owned, id);
-        Ok(id)
-    }
-
-    fn build_values_array(&self) -> Arc<StringViewArray> {
-        Arc::new(StringViewArray::from_iter_values(
-            self.strings.iter().map(String::as_str),
-        ))
     }
 }
 
@@ -565,7 +517,7 @@ fn build_promoted_resources(
                 _ => {}
             }
             if config.should_promote_resource_attr(k)
-                && !is_replica_label(config.ingest.replica_labels(), k)
+                && !config.ingest.schema.is_ha_replica_label(k)
             {
                 labels.push((k.clone(), v.clone()));
             }
@@ -573,7 +525,7 @@ fn build_promoted_resources(
 
         if config.translate_service_to_job_instance {
             if let Some(svc_name) = service_name
-                && !is_replica_label(config.ingest.replica_labels(), "job")
+                && !config.ingest.schema.is_ha_replica_label("job")
             {
                 let job = match service_namespace {
                     Some(ns) if !ns.is_empty() => format!("{ns}/{svc_name}"),
@@ -583,7 +535,7 @@ fn build_promoted_resources(
                 labels.insert(0, ("job".to_owned(), job));
             }
             if let Some(inst) = service_instance_id
-                && !is_replica_label(config.ingest.replica_labels(), "instance")
+                && !config.ingest.schema.is_ha_replica_label("instance")
             {
                 labels.insert(0, ("instance".to_owned(), inst.to_owned()));
             }
@@ -639,8 +591,6 @@ fn extract_timestamps_ms(batch: &RecordBatch) -> Result<Vec<i64>, IngestError> {
 /// decoding.
 pub struct OtapNormalizer {
     config: OtapConfig,
-    interner: BatchInterner,
-    promoted_scratch: Vec<(usize, u32)>,
 }
 
 impl Default for OtapNormalizer {
@@ -653,11 +603,7 @@ impl OtapNormalizer {
     /// Creates a new OTAP normalizer with the given configuration.
     #[must_use]
     pub fn new(config: OtapConfig) -> Self {
-        Self {
-            config,
-            interner: BatchInterner::new(),
-            promoted_scratch: Vec::new(),
-        }
+        Self { config }
     }
 
     /// Returns a reference to the normalizer configuration.
@@ -677,34 +623,29 @@ impl OtapNormalizer {
                 .as_ref()
                 .map_or(0, |b| b.num_rows() as u64);
 
+        let empty_result =
+            |skipped_histograms: u64, cfg: &IngestConfig| -> Result<IngestBatch, IngestError> {
+                let built = ChunkBatchBuilder::new(cfg.schema.clone()).finish()?;
+                Ok(IngestBatch {
+                    batch: built.batch,
+                    meta: built.meta,
+                    stats: IngestStats {
+                        skipped_histograms,
+                        ..IngestStats::default()
+                    },
+                })
+            };
+
         let Some(metrics_batch) = otap.univariate_metrics.as_ref() else {
-            return Ok(IngestBatch {
-                batch: empty_ingest_record_batch(),
-                stats: IngestStats {
-                    skipped_histograms,
-                    ..IngestStats::default()
-                },
-            });
+            return empty_result(skipped_histograms, &self.config.ingest);
         };
 
         let Some(dp_batch) = otap.number_data_points.as_ref() else {
-            return Ok(IngestBatch {
-                batch: empty_ingest_record_batch(),
-                stats: IngestStats {
-                    skipped_histograms,
-                    ..IngestStats::default()
-                },
-            });
+            return empty_result(skipped_histograms, &self.config.ingest);
         };
 
         if metrics_batch.num_rows() == 0 || dp_batch.num_rows() == 0 {
-            return Ok(IngestBatch {
-                batch: empty_ingest_record_batch(),
-                stats: IngestStats {
-                    skipped_histograms,
-                    ..IngestStats::default()
-                },
-            });
+            return empty_result(skipped_histograms, &self.config.ingest);
         }
 
         // 1. Index UnivariateMetrics by `id`.
@@ -820,15 +761,11 @@ impl OtapNormalizer {
             })
             .transpose()?;
 
-        // 4. Normalize each data point into the canonical flat Arrow schema.
-        self.interner.reset();
-        let mut builder =
-            CanonicalBatchBuilder::new(dp_batch.num_rows(), self.config.ingest.max_label_columns);
-        let replica_labels = self.config.ingest.replica_labels();
+        // 4. Normalize each data point into the canonical `chunk_hot_variant_v1` Arrow schema.
+        let mut builder = ChunkBatchBuilder::new(self.config.ingest.schema.clone());
 
         let mut merged_labels: Vec<(&str, &str)> = Vec::new();
         let mut dedup_labels: Vec<(&str, &str)> = Vec::new();
-        let mut overflow_scratch: Vec<(&str, &str)> = Vec::new();
         let mut stats = IngestStats {
             skipped_histograms,
             ..IngestStats::default()
@@ -857,7 +794,7 @@ impl OtapNormalizer {
                 )));
             };
 
-            // Merge labels in ascending precedence: resource -> scope -> data point -> __name__.
+            // Merge labels in ascending precedence: resource -> scope -> data point.
             // Later entries overwrite earlier entries with the same key.
             merged_labels.clear();
             if let Some(res_id) = metric.resource_id
@@ -871,7 +808,7 @@ impl OtapNormalizer {
                 && let Some(attrs) = scope_attrs.get(&sc_id)
             {
                 for (k, v) in attrs {
-                    if !is_replica_label(replica_labels, k) {
+                    if !self.config.ingest.schema.is_ha_replica_label(k) {
                         merged_labels.push((k.as_str(), v.as_str()));
                     }
                 }
@@ -880,12 +817,11 @@ impl OtapNormalizer {
                 && let Some(attrs) = dp_attrs.get(&ids[row])
             {
                 for (k, v) in attrs {
-                    if !is_replica_label(replica_labels, k) {
+                    if !self.config.ingest.schema.is_ha_replica_label(k) {
                         merged_labels.push((k.as_str(), v.as_str()));
                     }
                 }
             }
-            merged_labels.push((METRIC_NAME_COLUMN, metric.name));
 
             // Stable sort by key and keep the last value per key so data-point attributes
             // override scope/resource attributes deterministically.
@@ -901,44 +837,28 @@ impl OtapNormalizer {
                 }
             }
 
-            let series_id = hash_sorted_labels(dedup_labels.iter().copied());
-            let name_sym = self.interner.intern(metric.name)?;
-
-            self.promoted_scratch.clear();
-            overflow_scratch.clear();
-            for &(k, v) in &dedup_labels {
-                if k == METRIC_NAME_COLUMN {
-                    continue;
-                }
-                if let Some(col_idx) = builder.resolve_label_column(k) {
-                    let val_sym = self.interner.intern(v)?;
-                    self.promoted_scratch.push((col_idx, val_sym));
-                } else {
-                    overflow_scratch.push((k, v));
-                }
-            }
-
-            builder.append_sample(
-                name_sym,
-                series_id,
-                timestamps_ms[row],
-                value,
-                &self.promoted_scratch,
-                &overflow_scratch,
+            builder.push_series(
+                metric.name,
+                dedup_labels.iter().copied(),
+                [Sample::new(timestamps_ms[row], value)],
             )?;
             stats.written_samples += 1;
         }
 
         stats.series = stats.written_samples;
-        let dict_values = self.interner.build_values_array();
-        let batch = builder.finish(dict_values)?;
-        Ok(IngestBatch { batch, stats })
+        let built = builder.finish()?;
+        Ok(IngestBatch {
+            batch: built.batch,
+            meta: built.meta,
+            stats,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
 
     use arrow_array::types::{TimestampMillisecondType, UInt64Type};
     use arrow_array::{
@@ -946,9 +866,11 @@ mod tests {
         TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
     };
     use arrow_schema::{Fields, Schema};
+    use parquet_variant::Variant;
+    use parquet_variant_compute::VariantArray;
+    use prometheus_schema::{is_stale_nan, validate_schema};
 
     use super::*;
-    use crate::schema::{is_stale_nan, label_column_name};
 
     fn plain_meta() -> HashMap<String, String> {
         HashMap::from([("encoding".to_owned(), "plain".to_owned())])
@@ -1113,59 +1035,74 @@ mod tests {
             .with_table(OtapPayloadType::ResourceAttrs, res_attrs);
 
         let cfg = OtapConfig::default()
-            .with_ingest(IngestConfig::default().with_replica_labels(["replica"]))
+            .with_ingest(
+                IngestConfig::default()
+                    .with_replica_labels(["replica"])
+                    .unwrap(),
+            )
             .with_promote_resource_attributes(["cloud.region", "host.cpus"]);
         let mut norm = OtapNormalizer::new(cfg);
         let out = norm.normalize(&otap).unwrap();
 
         assert_eq!(out.stats.written_samples, 3);
         assert_eq!(out.batch.num_rows(), 3);
-        assert!(
-            out.batch
-                .column_by_name(&label_column_name("replica"))
-                .is_none()
-        );
-        assert!(
-            out.batch
-                .column_by_name(&label_column_name("ignored.attr"))
-                .is_none()
-        );
+        let hot_labels = validate_schema(out.batch.schema().as_ref()).unwrap();
 
+        let va = VariantArray::try_new(out.batch.column(4).as_ref()).unwrap();
+        let metadata = va.metadata_column().as_binary_view();
+        let residual_val = va.value_column().as_binary_view();
+        let typed_struct = va.typed_value_column().map(|t| t.as_struct());
+
+        let decode_labels = |row: usize| -> BTreeMap<String, String> {
+            let mut m = BTreeMap::new();
+            if let Some(typed) = typed_struct
+                && !typed.is_null(row)
+            {
+                for key in &hot_labels {
+                    let hs = typed.column_by_name(key).unwrap().as_struct();
+                    let sv = hs.column_by_name("typed_value").unwrap().as_string_view();
+                    if !hs.is_null(row) && !sv.is_null(row) && !sv.value(row).is_empty() {
+                        m.insert(key.clone(), sv.value(row).to_owned());
+                    }
+                }
+            }
+            if !residual_val.is_null(row) {
+                let v = Variant::try_new(metadata.value(row), residual_val.value(row)).unwrap();
+                if let Some(obj) = v.as_object() {
+                    for (k, val) in obj.iter() {
+                        if let Some(s) = val.as_string()
+                            && !s.is_empty()
+                        {
+                            m.insert(k.to_owned(), s.to_owned());
+                        }
+                    }
+                }
+            }
+            m
+        };
+
+        // Canonical sort order places `"api.requests.total"` (row 0) before `"http_requests_total"`
+        // (rows 1 and 2, which share identical canonical `series_id` after replica stripping).
         let ids = out.batch.column(1).as_primitive::<UInt64Type>();
-        // Row 0 had replica="ha-a", row 1 had no replica -> identical canonical series_id!
-        assert_eq!(ids.value(0), ids.value(1));
-        assert_ne!(ids.value(0), ids.value(2));
+        assert_eq!(ids.value(1), ids.value(2));
+        assert_ne!(ids.value(0), ids.value(1));
 
-        let ts = out
-            .batch
-            .column(2)
-            .as_primitive::<TimestampMillisecondType>();
-        assert_eq!(ts.value(0), 1_700_000_000_000);
-        assert_eq!(ts.value(1), 1_700_000_015_000);
-        assert_eq!(ts.value(2), 1_700_000_030_000);
+        let samples = out.batch.column(5).as_list::<i32>();
+        let inner = samples.values().as_struct();
+        let ts = inner.column(0).as_primitive::<TimestampMillisecondType>();
+        let vals = inner.column(1).as_primitive::<Float64Type>();
+        assert_eq!(ts.value(0), 1_700_000_030_000);
+        assert_eq!(ts.value(1), 1_700_000_000_000);
+        assert_eq!(ts.value(2), 1_700_000_015_000);
+        assert_eq!(vals.value(0), 7.0);
+        assert_eq!(vals.value(1), 42.5);
+        assert!(is_stale_nan(vals.value(2)));
 
-        let vals = out.batch.column(3).as_primitive::<Float64Type>();
-        assert_eq!(vals.value(0), 42.5);
-        assert!(is_stale_nan(vals.value(1)));
-        assert_eq!(vals.value(2), 7.0);
-
-        let job_col = out
-            .batch
-            .column_by_name(&label_column_name("job"))
-            .unwrap()
-            .as_dictionary::<UInt32Type>();
-        let job_vals = job_col.values().as_string_view();
-        assert_eq!(
-            job_vals.value(job_col.keys().value(0) as usize),
-            "prod/checkout"
-        );
-
-        let cpus_col = out
-            .batch
-            .column_by_name(&label_column_name("host.cpus"))
-            .unwrap()
-            .as_dictionary::<UInt32Type>();
-        let cpus_vals = cpus_col.values().as_string_view();
-        assert_eq!(cpus_vals.value(cpus_col.keys().value(2) as usize), "16");
+        let l0 = decode_labels(0);
+        assert_eq!(l0.get("host.cpus").map(String::as_str), Some("16"));
+        let l1 = decode_labels(1);
+        assert!(!l1.contains_key("replica"));
+        assert!(!l1.contains_key("ignored.attr"));
+        assert_eq!(l1.get("job").map(String::as_str), Some("prod/checkout"));
     }
 }
